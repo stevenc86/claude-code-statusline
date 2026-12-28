@@ -34,7 +34,8 @@ Fable  ███████████████                 49%  (4d08h
 - Claude Code passes the current context window, plan quota, effort, cost, prompt-cache health, open PR, and flags on stdin every render. The statusline reads these directly — so context matches `/context` exactly (and is correct on the 1M beta), and a new session never shows another session's numbers.
 
 **Performance:**
-- ~20 ms render. All expensive work (3 ccusage calls + transcript scan + git status) runs in parallel in a detached, single-flight refresh worker; the main path never blocks.
+- ~20 ms render. All expensive work runs in detached, single-flight workers — one for the transcript scan + git status, one for the 3 ccusage calls — so the main path never blocks.
+- Costs refresh every 10 minutes at background priority: each ccusage call re-reads every transcript on disk, so running it on every change would keep several CPU cores busy.
 - Incremental refresh: re-scans transcript / git only when their mtime changes — compared per session, so one busy session doesn't make the others refresh.
 
 **Other:**
@@ -113,19 +114,23 @@ Each `#` in the bar is colored by its **position**, not by the overall fill valu
 
 | State | Time | Notes |
 |-------|------|-------|
-| Warm cache (typical) | **~20 ms** | reads two JSON caches + `settings.json`, renders, fires-and-forgets refresh if stale |
+| Warm cache (typical) | **~20 ms** | reads three JSON caches + `settings.json`, renders, fires-and-forgets refresh if stale |
 | Cold start (first ever run) | ~20 ms | same render cost; cost / git / transcript-derived fields show `-` until the background refresh writes the cache |
-| Background refresh | 5–10 s | 3 ccusage calls + transcript scan + git status run in parallel via `ThreadPoolExecutor`; never blocks render |
+| Session refresh | < 1 s | transcript scan + git status in parallel; never blocks render |
+| Cost refresh | seconds to minutes | 3 ccusage calls in parallel at background priority (`taskpolicy -b` on macOS, `nice` on Linux); grows with the size of `~/.claude/projects` |
 
-Refresh triggers (any of):
+Session refresh triggers (any of, at most once every 5 s):
 - Cache age > 60 s
 - Transcript file mtime changed
 - `.git/index` mtime changed
 
-Refreshes are **single-flight**: spawning a refresh worker is gated by an on-disk lock (`~/.claude/.statusline-refresh.lock`), so an actively streaming session—where the transcript mtime changes constantly—never piles up redundant refresh subprocesses. At most one refresh runs at a time; an abandoned lock is reclaimed after 45 s.
+Cost refresh trigger: 10 minutes since the last attempt, whichever session notices first. The 💰 and 🔥 numbers can therefore lag by that much.
+
+Refreshes are **single-flight**: spawning a refresh worker is gated by an on-disk lock (`~/.claude/.statusline-refresh.lock`, and `.statusline-cost.lock` for costs), so an actively streaming session—where the transcript mtime changes constantly—never piles up redundant refresh subprocesses. At most one of each runs at a time; an abandoned lock is reclaimed after 45 s (costs: 510 s). A ccusage call that exceeds 8 minutes is killed together with its child processes, and the previous number stays on screen.
 
 Caches:
-- `~/.claude/.statusline-cache.json` — cost / burn / git / transcript-derived fields (this script maintains). Account-wide ccusage costs sit at the top level; git and transcript-derived fields are stored **per session** under `sessions.<session_id>`, so several concurrent Claude Code sessions each show their own tool count, agents, and latency instead of overwriting one another. Session entries idle for 24 h are pruned (at most 30 kept). Context and plan quota are **not** cached here — they're read live from the statusline input on every render.
+- `~/.claude/.statusline-cost-cache.json` — account-wide ccusage cost / burn, shared by all sessions (this script maintains).
+- `~/.claude/.statusline-cache.json` — git / transcript-derived fields (this script maintains), stored **per session** under `sessions.<session_id>`, so several concurrent Claude Code sessions each show their own tool count, agents, and latency instead of overwriting one another. Session entries idle for 24 h are pruned (at most 30 kept). Context and plan quota are **not** cached here — they're read live from the statusline input on every render.
 - `~/.claude/plugins/oh-my-claudecode/.usage-cache-anthropic.json` — 5h / 7d / per-model weekly plan quota (OMC HUD maintains, 60 s TTL). The 5h/7d *display* prefers the real-time stdin `rate_limits`, but this cache is the only source of the per-model bars (**Fable**, Sonnet, Opus) and the 5h/7d fallback, so the HUD still refreshes when installed.
 
 ## Requirements
@@ -236,7 +241,7 @@ Costs are token-estimated by ccusage at public Anthropic API prices, regardless 
 ```bash
 ls ~/.claude/settings.json.bak.*    # find latest backup
 cp ~/.claude/settings.json.bak.<timestamp> ~/.claude/settings.json
-rm -f ~/.claude/.statusline-cache.json   # safe to remove anytime
+rm -f ~/.claude/.statusline-cache.json ~/.claude/.statusline-cost-cache.json   # safe to remove anytime
 ```
 
 ## Known Limitations
