@@ -39,14 +39,6 @@ def _strip_ansi(s):
     return re.sub(r"\033\[[0-9;]*m", "", s)
 
 
-class FakeRun:
-    """Stand-in for subprocess.run's CompletedProcess (only .stdout is read)."""
-
-    def __init__(self, stdout):
-        self.stdout = stdout
-        self.returncode = 0
-
-
 class FormattingTests(unittest.TestCase):
     def test_fmt_remaining(self):
         self.assertEqual(sl.fmt_remaining(0), "0m")
@@ -318,32 +310,45 @@ class ScanTranscriptTests(unittest.TestCase):
         self.assertEqual(out["agents_running"], 0)
 
 
+class FakePopen:
+    """Stand-in for a ccusage process: prints `stdout`, or hangs until killed."""
+    pid = 424242
+
+    def __init__(self, stdout="", hangs=False):
+        self._stdout, self._hangs = stdout, hangs
+
+    def communicate(self, timeout=None):
+        if self._hangs and timeout is not None:
+            raise sl.subprocess.TimeoutExpired("ccusage", timeout)
+        return self._stdout, None
+
+
 class CcusageParsingTests(unittest.TestCase):
     def setUp(self):
-        self._orig_run = sl.subprocess.run
+        self._orig_popen = sl.subprocess.Popen
 
     def tearDown(self):
-        sl.subprocess.run = self._orig_run
+        sl.subprocess.Popen = self._orig_popen
 
     def test_monthly_exact_match(self):
         from datetime import datetime, timezone
         period = datetime.now(timezone.utc).strftime("%Y-%m")
-        sl.subprocess.run = lambda *a, **k: FakeRun(
+        sl.subprocess.Popen = lambda *a, **k: FakePopen(
             json.dumps({"monthly": [{"period": period, "totalCost": 42.5}]}))
         self.assertEqual(sl._ccusage_monthly()["monthly_cost"], 42.5)
 
     def test_monthly_falls_back_to_latest(self):
-        sl.subprocess.run = lambda *a, **k: FakeRun(
+        sl.subprocess.Popen = lambda *a, **k: FakePopen(
             json.dumps({"monthly": [{"period": "2099-01", "totalCost": 5},
                                     {"period": "2099-02", "totalCost": 9}]}))
         self.assertEqual(sl._ccusage_monthly()["monthly_cost"], 9.0)
 
     def test_monthly_empty(self):
-        sl.subprocess.run = lambda *a, **k: FakeRun(json.dumps({"monthly": []}))
+        sl.subprocess.Popen = lambda *a, **k: FakePopen(json.dumps({"monthly": []}))
         self.assertEqual(sl._ccusage_monthly()["monthly_cost"], 0.0)
 
     def test_plan_week_sums_daily(self):
-        sl.subprocess.run = lambda *a, **k: FakeRun(
+        sl.subprocess.Popen = lambda *a, **k: FakePopen(
             json.dumps({"daily": [{"totalCost": 1.5}, {"totalCost": 2.5}]}))
         out = sl._ccusage_plan_week("2026-05-26T00:00:00Z")
         self.assertEqual(out["plan_week_cost"], 4.0)
@@ -353,6 +358,20 @@ class CcusageParsingTests(unittest.TestCase):
         out = sl._ccusage_plan_week(None)
         self.assertEqual(out["plan_week_cost"], 0.0)
         self.assertIsNone(out["plan_week_reset"])
+
+    def test_timeout_kills_the_whole_process_group(self):
+        # Killing only the node launcher would orphan the native binary.
+        spawned, killed = {}, []
+        sl.subprocess.Popen = lambda *a, **k: spawned.update(k) or FakePopen(hangs=True)
+        orig_killpg = sl.os.killpg
+        sl.os.killpg = lambda pgid, sig: killed.append(pgid)
+        try:
+            with self.assertRaises(sl.subprocess.TimeoutExpired):
+                sl._run_ccusage("monthly")
+        finally:
+            sl.os.killpg = orig_killpg
+        self.assertTrue(spawned["start_new_session"])   # own group, so killpg is safe
+        self.assertEqual(killed, [FakePopen.pid])
 
 
 class RenderTests(unittest.TestCase):
@@ -676,7 +695,7 @@ class PerSessionCacheTests(unittest.TestCase):
     def tearDown(self):
         for n, fn in self._orig.items():
             setattr(sl, n, fn)
-        for p in (sl.LOCAL_CACHE, sl.REFRESH_LOCK):
+        for p in (sl.LOCAL_CACHE, sl.REFRESH_LOCK, sl.COST_CACHE, sl.COST_LOCK):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -723,7 +742,7 @@ class PerSessionCacheTests(unittest.TestCase):
     def test_refresh_writes_own_session_and_keeps_others(self):
         now = time.time()
         sl.write_local_cache_atomic({
-            "block_cost": 1.0, "tx_tool_count": 985, "ctx_pct": 8.0,   # legacy flat keys
+            "block_cost": 1.0, "tx_tool_count": 985, "ctx_pct": 8.0,   # legacy top-level keys
             "sessions": {
                 "A": {"tx_tool_count": 5, "timestamp": now - 10},
                 "stale": {"tx_tool_count": 1, "timestamp": now - sl.SESSION_CACHE_TTL - 60},
@@ -735,11 +754,37 @@ class PerSessionCacheTests(unittest.TestCase):
         self.assertEqual(set(out["sessions"]), {"A", "B"})        # stale pruned
         self.assertEqual(out["sessions"]["A"]["tx_tool_count"], 5)  # untouched
         self.assertEqual(out["sessions"]["B"]["tx_tool_count"], 2)
-        self.assertEqual(out["block_cost"], 3.0)                    # account-wide, refreshed
-        self.assertEqual(out["monthly_cost"], 30.0)
-        self.assertNotIn("tx_tool_count", out)                      # legacy keys dropped
-        self.assertNotIn("ctx_pct", out)
+        self.assertEqual(set(out), {"sessions"})                    # legacy keys dropped
+        self.assertFalse(sl.COST_CACHE.exists())                    # costs have their own worker
         self.assertFalse(sl.REFRESH_LOCK.exists())                  # lock released
+
+    def test_cost_refresh_writes_only_the_cost_cache(self):
+        sl.write_local_cache_atomic({"sessions": {"A": {"tx_tool_count": 5}}})
+        sl.try_acquire_lock(sl.COST_LOCK, sl.COST_LOCK_TTL)
+        sl.refresh_cost_cache()
+        costs = sl.read_local_cache(sl.COST_CACHE)
+        self.assertEqual(costs["block_cost"], 3.0)
+        self.assertEqual(costs["monthly_cost"], 30.0)
+        self.assertEqual(costs["plan_week_cost"], 9.0)
+        self.assertEqual(sl.read_local_cache(), {"sessions": {"A": {"tx_tool_count": 5}}})
+        self.assertFalse(sl.needs_cost_refresh(costs))
+        self.assertFalse(sl.COST_LOCK.exists())                     # lock released
+
+    def test_failed_ccusage_keeps_previous_cost_and_waits_for_next_round(self):
+        sl.write_local_cache_atomic({"block_cost": 1.0, "monthly_cost": 20.0,
+                                     "attempted_at": 0}, sl.COST_CACHE)
+        sl._ccusage_monthly = lambda: 1 / 0
+        sl.refresh_cost_cache()
+        costs = sl.read_local_cache(sl.COST_CACHE)
+        self.assertEqual(costs["monthly_cost"], 20.0)               # failed: kept
+        self.assertEqual(costs["block_cost"], 3.0)                  # succeeded: updated
+        self.assertFalse(sl.needs_cost_refresh(costs))              # no retry loop
+
+    def test_cost_refresh_skips_when_another_worker_just_finished(self):
+        fresh = {"block_cost": 1.0, "attempted_at": time.time()}
+        sl.write_local_cache_atomic(fresh, sl.COST_CACHE)
+        sl.refresh_cost_cache()
+        self.assertEqual(sl.read_local_cache(sl.COST_CACHE), fresh)
 
     def test_failed_task_keeps_previous_session_values(self):
         now = time.time()
@@ -772,15 +817,20 @@ class MainTests(unittest.TestCase):
         import io
         self._io = io
         self._saved = (sys.stdin, sys.stdout, sys.argv,
-                       sl.refresh_local_cache_async, sl.refresh_usage_cache_async)
+                       sl.refresh_local_cache_async, sl.refresh_usage_cache_async,
+                       sl.refresh_cost_cache_async)
+        self.cost_spawns = []
         sl.refresh_local_cache_async = lambda data: False   # never spawn workers
+        sl.refresh_cost_cache_async = lambda: self.cost_spawns.append(1) or True
         sl.refresh_usage_cache_async = lambda data: None
         sys.argv = ["statusline.py"]
 
     def tearDown(self):
         (sys.stdin, sys.stdout, sys.argv,
-         sl.refresh_local_cache_async, sl.refresh_usage_cache_async) = self._saved
-        sl.release_lock(sl.REFRESH_LOCK)
+         sl.refresh_local_cache_async, sl.refresh_usage_cache_async,
+         sl.refresh_cost_cache_async) = self._saved
+        for p in (sl.REFRESH_LOCK, sl.COST_LOCK, sl.COST_CACHE):
+            sl.release_lock(p)
 
     def _main(self, stdin_text):
         sys.stdin = self._io.StringIO(stdin_text)
@@ -799,6 +849,21 @@ class MainTests(unittest.TestCase):
         self.assertIn("🤖 Fable 5.1", out)
         self.assertIn("5h", out)
 
+    def test_transcript_activity_does_not_recompute_costs(self):
+        sl.write_local_cache_atomic({"block_cost": 7.25, "attempted_at": time.time() - 300},
+                                    sl.COST_CACHE)
+        for i in range(5):                                          # five sessions, all stale
+            out = self._main(json.dumps({"session_id": f"s{i}", "transcript_path": "", "cwd": ""}))
+        self.assertIn("$7.25", _strip_ansi(out))                    # cost still displayed
+        self.assertEqual(self.cost_spawns, [])
+
+    def test_overdue_costs_spawn_a_single_worker(self):
+        sl.write_local_cache_atomic({"attempted_at": time.time() - sl.COST_STALE_SECS - 1},
+                                    sl.COST_CACHE)
+        for _ in range(3):
+            self._main("{}")
+        self.assertEqual(self.cost_spawns, [1])
+
 
 class NeedsRefreshTests(unittest.TestCase):
     def test_no_cache_timestamp_forces_refresh(self):
@@ -807,6 +872,14 @@ class NeedsRefreshTests(unittest.TestCase):
     def test_fresh_cache_no_change(self):
         cache = {"timestamp": time.time(), "transcript_mtime": None, "git_index_mtime": None}
         self.assertFalse(sl.needs_refresh({"transcript_path": ""}, cache, {}))
+
+    def test_changed_transcript_waits_for_the_minimum_gap(self):
+        def cache(age):
+            return {"timestamp": time.time() - age, "transcript_mtime": 1.0,
+                    "git_index_mtime": None}
+        data = {"transcript_path": ""}                              # mtime None != 1.0
+        self.assertFalse(sl.needs_refresh(data, cache(1), {}))
+        self.assertTrue(sl.needs_refresh(data, cache(sl.SESSION_REFRESH_MIN_SECS + 1), {}))
 
     def test_stale_timestamp(self):
         cache = {"timestamp": time.time() - 3600}

@@ -11,10 +11,13 @@ Layout (lines printed top → bottom):
     L6+ Fable ██        ##%  (per-model weekly sub-limits, only when OMC reports them)
 
 Performance:
-- Rendering reads three JSON files (the local cost/transcript cache — keyed per
-  session — the plan-usage cache, and settings.json) and is ~20 ms warm. Both caches are refreshed by detached
-  subprocesses, so the render path never blocks.
+- Rendering reads four JSON files (the transcript/git cache — keyed per session —
+  the account-wide cost cache, the plan-usage cache, and settings.json) and is
+  ~20 ms warm. The caches are refreshed by detached subprocesses, so the render
+  path never blocks.
 - The transcript and git index are re-scanned only when their mtime changes.
+- ccusage re-reads every transcript on disk, so costs refresh on their own
+  10-minute clock, in a separate worker running at background priority.
 - Refreshes are single-flight: spawning a refresh worker is gated by an on-disk
   lock, so an active session can never pile up redundant refresh subprocesses.
 """
@@ -32,7 +35,7 @@ from pathlib import Path
 # concurrent.futures / tempfile / timedelta are imported lazily inside the
 # refresh path only; keeping them off the hot render path saves ~7 ms/render.
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 # ---------- visual config ----------
 BAR_WIDTH = 30
@@ -60,19 +63,34 @@ OMC_HUD = CLAUDE_DIR / "hud" / "omc-hud.mjs"
 LOCAL_CACHE = CLAUDE_DIR / ".statusline-cache.json"
 REFRESH_LOCK = CLAUDE_DIR / ".statusline-refresh.lock"
 USAGE_LOCK = CLAUDE_DIR / ".statusline-usage.lock"
+COST_CACHE = CLAUDE_DIR / ".statusline-cost-cache.json"
+COST_LOCK = CLAUDE_DIR / ".statusline-cost.lock"
 CACHE_STALE_SECS = 60
+# Floor between two transcript/git refreshes of one session: a streaming session
+# changes its transcript on every redraw.
+SESSION_REFRESH_MIN_SECS = 5
+# Every ccusage call re-reads all transcripts on disk — tens of CPU-seconds once
+# ~/.claude/projects reaches several GB — so costs are recomputed this rarely.
+COST_STALE_SECS = 10 * 60
+# Generous because the calls run at background priority and yield to real work:
+# 8 GB of transcripts took 102 s on a busy 12-core Mac. Stays below COST_STALE_SECS.
+CCUSAGE_TIMEOUT = 480
+TASKPOLICY = "/usr/sbin/taskpolicy"  # macOS only
 BG_LOOKBACK_SECS = 30 * 60  # how far back to count bg Bash tool_uses
 # A sub-agent with no result/notification after this long is assumed dead (e.g. the
 # session was killed mid-run), so it can't haunt the agent line forever.
 AGENT_LOOKBACK_SECS = 2 * 60 * 60
 SCOPED_LABEL_MAX = 6  # per-model quota bar labels ("Fable") are truncated to this
 # Lock TTLs: a lock older than this is treated as abandoned (worker died) and
-# reclaimed. REFRESH must exceed the slowest ccusage timeout (30 s) so a healthy
-# worker is never pre-empted; USAGE only debounces the node HUD spawn.
+# reclaimed. REFRESH must exceed the git timeouts (11 s in total) and COST the
+# ccusage timeout, so a healthy worker is never pre-empted; USAGE only debounces
+# the node HUD spawn.
 REFRESH_LOCK_TTL = 45
+COST_LOCK_TTL = CCUSAGE_TIMEOUT + 30
 USAGE_LOCK_TTL = 15
-# Local cache layout: account-wide ccusage fields at the top level (shared by all
-# sessions); transcript / git fields per session under "sessions".
+# Account-wide ccusage fields, kept in COST_CACHE and shared by all sessions.
+# Transcript / git fields live per session under "sessions" in LOCAL_CACHE. Two
+# files because two workers write them, and neither may overwrite the other.
 ACCOUNT_KEYS = ("block_cost", "burn", "monthly_cost", "plan_week_cost", "plan_week_reset")
 SESSION_CACHE_TTL = 24 * 60 * 60  # drop a session's entry after a day without refresh
 SESSION_CACHE_MAX = 30            # and keep at most this many session entries
@@ -598,11 +616,12 @@ def refresh_usage_cache_async(input_json):
 
 
 # ---------- local cache ----------
-def read_local_cache():
+def read_local_cache(path=LOCAL_CACHE):
     try:
-        return json.loads(LOCAL_CACHE.read_text())
+        cache = json.loads(path.read_text())
     except Exception:
         return {}
+    return cache if isinstance(cache, dict) else {}
 
 
 def session_key(data):
@@ -614,10 +633,11 @@ def session_key(data):
 
 
 def session_view(cache, data):
-    """Flatten the shared local cache for one session.
+    """Flatten the caches for one session.
 
-    The cache holds account-wide ccusage fields at the top level and every
-    session's transcript / git fields under `sessions[<session_key>]`, so
+    `cache` is LOCAL_CACHE overlaid with COST_CACHE: account-wide ccusage fields
+    at the top level and every session's transcript / git fields under
+    `sessions[<session_key>]`, so
     concurrent sessions no longer overwrite each other's tx_* numbers (and no
     longer thrash refreshes by fighting over one transcript_mtime). A legacy
     flat cache (pre-1.6) yields only its account fields, so another session's
@@ -645,16 +665,16 @@ def _prune_sessions(sessions, now):
     return live
 
 
-def write_local_cache_atomic(data):
+def write_local_cache_atomic(data, path=LOCAL_CACHE):
     import tempfile
-    LOCAL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
-        prefix=".statusline-cache.", suffix=".tmp", dir=str(LOCAL_CACHE.parent)
+        prefix=".statusline-cache.", suffix=".tmp", dir=str(path.parent)
     )
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(data, f)
-        os.replace(tmp, LOCAL_CACHE)
+        os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
@@ -705,12 +725,29 @@ def release_lock(lock_path):
 
 
 # ---------- ccusage callers (refresh only) ----------
+def _run_ccusage(*args):
+    """Run `ccusage <args> --json` and return the parsed output.
+
+    `ccusage` is a node launcher around a native binary. Killing only the launcher
+    on timeout would leave the binary running as an orphan at full CPU, so each
+    call gets its own process group and the whole group is killed."""
+    import signal
+    p = subprocess.Popen(
+        ["ccusage", *args, "--json"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, start_new_session=True,
+    )
+    try:
+        out, _ = p.communicate(timeout=CCUSAGE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return json.loads(out)
+
+
 def _ccusage_blocks():
-    out = subprocess.run(
-        ["ccusage", "blocks", "--active", "--json"],
-        capture_output=True, text=True, timeout=15,
-    ).stdout
-    blocks = (json.loads(out).get("blocks") or [])
+    blocks = _run_ccusage("blocks", "--active").get("blocks") or []
     if not blocks:
         return {"block_cost": None, "burn": None}
     b = blocks[0]
@@ -723,11 +760,7 @@ def _ccusage_blocks():
 
 def _ccusage_monthly():
     period = datetime.now(timezone.utc).strftime("%Y-%m")
-    out = subprocess.run(
-        ["ccusage", "monthly", "--json"],
-        capture_output=True, text=True, timeout=30,
-    ).stdout
-    months = json.loads(out).get("monthly") or []
+    months = _run_ccusage("monthly").get("monthly") or []
     for e in months:
         if e.get("period") == period:
             return {"monthly_cost": float(e.get("totalCost", 0))}
@@ -746,23 +779,46 @@ def _ccusage_plan_week(reset_iso):
     reset_at = parse_iso(reset_iso)
     period_start = reset_at - timedelta(days=7)
     since = period_start.strftime("%Y%m%d")
-    out = subprocess.run(
-        ["ccusage", "daily", "--since", since, "--json"],
-        capture_output=True, text=True, timeout=30,
-    ).stdout
-    entries = json.loads(out).get("daily") or []
+    entries = _run_ccusage("daily", "--since", since).get("daily") or []
     total = sum(float(e.get("totalCost", 0)) for e in entries)
     return {"plan_week_cost": total, "plan_week_reset": reset_iso}
 
 
-# ---------- refresh worker ----------
-def refresh_local_cache(input_json):
-    """Parallel: 3 ccusage calls + transcript scan + git status. Atomic write.
+# ---------- refresh workers ----------
+def refresh_cost_cache():
+    """Parallel: 3 ccusage calls. Atomic write to COST_CACHE.
 
-    ccusage results are account-wide and go to the top level of the cache; the
-    transcript / git results belong to the session that spawned this worker and
-    go under `sessions[session_key(input_json)]` (see session_view). Other
-    sessions' entries are kept, minus any pruned as idle.
+    A call that fails keeps its previous value. `attempted_at` is stamped either
+    way, so a failing ccusage is retried on the normal clock, not in a loop.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        prev = read_local_cache(COST_CACHE)
+        if not needs_cost_refresh(prev):
+            return  # another worker finished between the render's check and our spawn
+        reset_iso = get_plan_usage().get("wk_reset")
+        calls = (_ccusage_blocks, _ccusage_monthly, lambda: _ccusage_plan_week(reset_iso))
+        output = {k: prev[k] for k in ACCOUNT_KEYS if k in prev}
+        with ThreadPoolExecutor(max_workers=len(calls)) as ex:
+            for fut in [ex.submit(fn) for fn in calls]:
+                try:
+                    output.update(fut.result())
+                except Exception:
+                    continue
+        output["attempted_at"] = time.time()
+        write_local_cache_atomic(output, COST_CACHE)
+    except Exception:
+        pass
+    finally:
+        release_lock(COST_LOCK)
+
+
+def refresh_local_cache(input_json):
+    """Parallel: transcript scan + git status. Atomic write to LOCAL_CACHE.
+
+    The results belong to the session that spawned this worker and go under
+    `sessions[session_key(input_json)]` (see session_view). Other sessions'
+    entries are kept, minus any pruned as idle.
 
     Context is no longer fetched here — it comes live from the statusline input's
     `context_window` field on every render (see read_context_window), which is
@@ -773,20 +829,15 @@ def refresh_local_cache(input_json):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     try:
         prev = read_local_cache()
-        plan = get_plan_usage()
-        reset_iso = plan.get("wk_reset")
         transcript = input_json.get("transcript_path", "")
         cwd = extract_cwd(input_json)
 
         tasks = {
-            "blocks": _ccusage_blocks,
-            "monthly": _ccusage_monthly,
-            "plan_week": lambda: _ccusage_plan_week(reset_iso),
             "transcript": lambda: scan_transcript(transcript),
             "git": lambda: get_git_status(cwd),
         }
 
-        account, session_fields = {}, {}
+        session_fields = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
             futs = {ex.submit(fn): name for name, fn in tasks.items()}
             for fut in as_completed(futs):
@@ -799,11 +850,9 @@ def refresh_local_cache(input_json):
                     # Namespace transcript fields under tx_ for cache clarity
                     for k, v in res.items():
                         session_fields[f"tx_{k}"] = v
-                elif tag == "git":
+                else:
                     for k, v in res.items():
                         session_fields[f"git_{k}"] = v
-                else:
-                    account.update(res)
 
         now = time.time()
         prev_sessions = prev.get("sessions") if isinstance(prev.get("sessions"), dict) else {}
@@ -819,16 +868,31 @@ def refresh_local_cache(input_json):
         sessions = _prune_sessions(prev_sessions, now)
         sessions[key] = entry
 
-        # Rebuilt from scratch (not dict(prev)) so legacy flat tx_*/git_*/ctx_*
-        # keys from pre-1.6 caches don't linger forever.
-        output = {k: prev[k] for k in ACCOUNT_KEYS if k in prev}
-        output.update(account)
-        output["sessions"] = sessions
-        write_local_cache_atomic(output)
+        # Rebuilt from scratch (not dict(prev)) so legacy top-level keys (costs
+        # before 1.7, flat tx_*/git_*/ctx_* before 1.6) don't linger forever.
+        write_local_cache_atomic({"sessions": sessions})
     except Exception:
         pass
     finally:
         release_lock(REFRESH_LOCK)
+
+
+def refresh_cost_cache_async():
+    """Spawn the detached cost worker. Returns True if the spawn started.
+
+    It runs at background priority, which its ccusage children inherit, so it
+    yields the CPU to whatever the user is actually doing."""
+    background = [TASKPOLICY, "-b"] if os.path.exists(TASKPOLICY) else ["nice", "-n", "19"]
+    try:
+        subprocess.Popen(
+            [*background, sys.executable or "python3", os.path.abspath(__file__),
+             "--refresh-costs"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def refresh_local_cache_async(input_json):
@@ -1187,8 +1251,11 @@ def needs_refresh(data, cache, plan):
     # refresh no longer makes this one look stale.
     # Time-based
     cache_ts = cache.get("timestamp")
-    if cache_ts is None or (time.time() - cache_ts) > CACHE_STALE_SECS:
+    age = None if cache_ts is None else time.time() - cache_ts
+    if age is None or age > CACHE_STALE_SECS:
         return True
+    if 0 <= age < SESSION_REFRESH_MIN_SECS:
+        return False
     # mtime-based: transcript / git index changed since last refresh
     transcript = data.get("transcript_path", "")
     cwd = extract_cwd(data)
@@ -1199,10 +1266,18 @@ def needs_refresh(data, cache, plan):
     return False
 
 
+def needs_cost_refresh(costs):
+    attempted_at = costs.get("attempted_at")
+    return attempted_at is None or not 0 <= time.time() - attempted_at <= COST_STALE_SECS
+
+
 def main():
     if "--version" in sys.argv[1:]:
         # Handle before reading stdin so it never blocks when run interactively.
         print(f"claude-code-statusline {__version__}")
+        return 0
+    if "--refresh-costs" in sys.argv[1:]:  # account-wide: needs no stdin either
+        refresh_cost_cache()
         return 0
 
     try:
@@ -1218,7 +1293,8 @@ def main():
         refresh_local_cache(data)
         return 0
 
-    cache = session_view(read_local_cache(), data)
+    costs = read_local_cache(COST_CACHE)
+    cache = session_view({**read_local_cache(), **costs}, data)
     plan = get_plan_usage()
     # Prefer live 5h/7d quota straight from stdin (real-time); the OMC cache
     # still supplies the per-model bars (Fable, Sonnet…), which stdin doesn't carry.
@@ -1241,6 +1317,9 @@ def main():
         if needs_refresh(data, cache, plan) and try_acquire_lock(REFRESH_LOCK, REFRESH_LOCK_TTL):
             if not refresh_local_cache_async(data):
                 release_lock(REFRESH_LOCK)
+        if needs_cost_refresh(costs) and try_acquire_lock(COST_LOCK, COST_LOCK_TTL):
+            if not refresh_cost_cache_async():
+                release_lock(COST_LOCK)
         if (OMC_HUD.exists()
                 and (plan["cache_age"] is None or plan["cache_age"] > CACHE_STALE_SECS)
                 and try_acquire_lock(USAGE_LOCK, USAGE_LOCK_TTL)):
