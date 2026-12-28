@@ -35,7 +35,7 @@ There is no build step and no package manifest — `statusline.py` is the delive
 ## Hard constraints (do not break these)
 
 - **Zero third-party dependencies.** `statusline.py` and the test suite use the Python stdlib only. No `requirements.txt`, no `pyproject.toml`. Do not add imports outside the stdlib.
-- **Python 3.9+.** CI runs the matrix 3.9–3.13. `from __future__ import annotations` lets signatures use newer typing syntax, but anything evaluated at runtime must work on 3.9.
+- **Python 3.9+.** CI runs the matrix 3.9–3.15. `from __future__ import annotations` lets signatures use newer typing syntax, but anything evaluated at runtime must work on 3.9.
 - **The render path must never emit a traceback.** `main()` wraps `render()` in a try/except that degrades to a one-line `🤖 <model>` fallback. A statusline that crashes breaks the user's terminal UI. Keep every render-path field defensive (`or 0`, `.get(...)`, broad `except Exception: pass`).
 - **macOS / Linux only.** Uses POSIX process APIs (`start_new_session`, `os.open` exclusive-create locks) and a Bash installer. Windows is explicitly unsupported.
 - Bump `__version__` in `statusline.py` when shipping a user-visible change; `--version` reads it.
